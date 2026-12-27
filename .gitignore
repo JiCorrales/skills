@@ -1,0 +1,4 @@
+.env
+secretos/
+.DS_Store
+Thumbs.db
