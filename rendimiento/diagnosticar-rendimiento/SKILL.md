@@ -5,7 +5,15 @@ description: "Lee trazas, métricas, logs y pruebas de carga para dar una lista 
 
 # Diagnosticar rendimiento
 
-Es el tercero de tres pasos: **medir** (`otel-distributed-tracing`), **estresar** (`estresar-sistema`) y **diagnosticar** (este).
+Es el tercero de tres pasos: **medir** (`otel-distributed-tracing`), **estresar** (`estresar-sistema`) y **diagnosticar** (este). Para hacer todo el recorrido: `optimizar-rendimiento`.
+
+## Desde cero
+
+Hace falta Node 18 o superior y una aplicación que ya mande trazas a Tempo. Comprobarlo con `node --version` y abriendo `http://127.0.0.1:3200/ready`.
+
+- Sin trazas: empezar por `otel-distributed-tracing`, que instala lo necesario en una PC sin nada.
+- Con trazas pero sin prueba de carga: el reporte funciona con el uso normal, buscando por TraceQL. Avisar que no muestra qué pasa con muchos usuarios.
+- Sin poder instalar nada: leer el código y entregar solo sospechas, marcadas como tales.
 
 **Terminado** significa: una lista ordenada donde cada punto tiene la evidencia (un `trace_id` o una consulta), la causa en el código con archivo y línea, el cambio propuesto y cómo comprobar que mejoró. "La base está lenta" no es un diagnóstico.
 
@@ -98,7 +106,7 @@ for (const { id, d } of traces) {
   // Entrada = primer span de servidor; una llamada entre APIs queda dentro de esa ruta.
   const entry = spans.filter((s) => s.server).sort((a, b) => a.start - b.start)[0] ?? spans.sort((a, b) => b.ms - a.ms)[0];
   const key = `${entry.service} · ${entry.route ? `${entry.name.split(' ')[0]} ${entry.route}` : entry.name}`;
-  const r = routes.get(key) ?? { ms: [], errors: 0, own: new Map(), sql: new Map(), gap: 0, worst: { ms: -1 } };
+  const r = routes.get(key) ?? { ms: [], errors: 0, own: new Map(), sql: new Map(), gap: 0, before: 0, after: 0, worst: { ms: -1 } };
   routes.set(key, r);
   r.ms.push(entry.ms); if (spans.some((s) => s.error)) r.errors++;
   if (entry.ms > r.worst.ms) r.worst = { ms: entry.ms, id };
@@ -111,21 +119,25 @@ for (const { id, d } of traces) {
     s.kids.forEach(walk);
   };
   walk(entry);
-  for (const [q, c] of seen) { const t = r.sql.get(q) ?? { n: 0, ms: 0, traces: 0 }; t.n += c.n; t.ms += c.ms; t.traces++; r.sql.set(q, t); }
+  for (const [q, c] of seen) { const t = r.sql.get(q) ?? { n: 0, ms: 0, traces: 0, max: 0 }; t.n += c.n; t.ms += c.ms; t.traces++; t.max = Math.max(t.max, c.n); r.sql.set(q, t); }
+  if (entry.kids.length) { // dónde cae el tiempo sin explicar de la entrada: antes, entre o después de sus hijos
+    r.before += Math.max(0, Math.min(...entry.kids.map((k) => k.start)) - entry.start);
+    r.after += Math.max(0, entry.end - Math.max(...entry.kids.map((k) => k.end)));
+  }
 }
 const pct = (list, p) => [...list].sort((a, b) => a - b)[Math.min(list.length - 1, Math.ceil(list.length * p) - 1)];
 const f = (n) => n.toFixed(n < 10 ? 1 : 0);
-const cell = (t) => String(t).replace(/\|/g, '\\|').slice(0, 140);
+const cell = (t) => String(t).replace(/\|/g, '\\|').slice(0, 300);
 const findings = [];
 for (const [route, r] of routes) {
   const n = r.ms.length, total = r.ms.reduce((a, b) => a + b, 0);
   const add = (type, what, ms, min = 0.1) => { if (ms / total >= min) findings.push({ route, type, what, perRequest: ms / n, share: ms / total, total: ms, trace: r.worst.id }); };
   for (const [q, s] of r.sql) {
     const times = s.n / s.traces;
-    if (times >= 3) add('Consulta repetida', `${f(times)} veces por petición: \`${q}\``, s.ms * (1 - 1 / times), 0); // queda una; se reporta siempre, aunque la espera la tape
+    if (times >= 3) add('Consulta repetida', `${f(times)} veces por petición, hasta ${s.max}: \`${q}\``, s.ms * (1 - 1 / times), 0); // queda una; se reporta siempre, aunque la espera la tape
     else add('Consulta pesada', `${f(s.ms / s.n)} ms cada una: \`${q}\``, s.ms);
   }
-  add('Tiempo sin explicar', 'dentro de la API, sin spans hijos: código, espera de conexión o de hilo', r.gap);
+  add('Tiempo sin explicar', `sin spans hijos: código o espera. Por petición: ${f(r.before / n)} ms antes del primer hijo, ${f(Math.max(0, r.gap - r.before - r.after) / n)} ms entre hijos, ${f(r.after / n)} ms al final`, r.gap);
 }
 findings.sort((a, b) => b.total - a.total);
 const lines = ['# Diagnóstico de rendimiento', '', `Traces pedidos: ${ids.length}. Analizados: ${ids.length - missing}. No encontrados en Tempo: ${missing}. Fuente: \`${source}\`.`, '',
@@ -139,6 +151,8 @@ console.log(lines.join('\n'));
 
 Límites del reporte:
 - El "tiempo asociado" es un **máximo** de lo que se puede ganar, no una promesa. Traer 20 registros en una consulta cuesta más que traer uno.
+- "Tiempo sin explicar" se divide en tres. Mucho **antes** del primer hijo y creciendo con la carga apunta a espera de conexión o de hilo; estable, a trabajo previo a la consulta. **Entre** hijos, a leer y armar filas. **Al final**, a serializar la respuesta. Son pistas: confirmarlas con un flame graph.
+- Las veces por consulta son un promedio y un máximo. Una última página con pocas filas baja el promedio.
 - La muestra del log favorece a los lentos y fallidos. Los p95 oficiales son los de k6 o Prometheus, no los de esta tabla.
 - Muchos "no encontrados" significan que el muestreo los descartó o que Tempo todavía no los recibe. Esperar 20 segundos y repetir.
 - No detecta llamadas en serie que podrían ir en paralelo ni consultas concatenadas (cada una parece distinta). Mirar el trace de ejemplo a mano.
@@ -163,7 +177,7 @@ En .NET revisar además llamadas síncronas sobre asíncronas (`.Result`, `.Wait
 
 ## Otras fuentes
 
-Usar las que existan. Los nombres dependen del exporter: confirmarlos primero en `/api/v1/label/__name__/values` de Prometheus.
+Usar las que existan. Los nombres `http_server_request_duration_seconds_*` se comprobaron con una API .NET y el pipeline de `otel-distributed-tracing`: ahí `http_route` sale **sin** barra inicial (`api/items`) y el servicio en `service_name`. Con otro exporter, confirmarlos en `/api/v1/label/__name__/values` de Prometheus.
 
 | Pregunta | Consulta |
 |---|---|
@@ -262,7 +276,7 @@ Incluir el flame chart del trace más representativo (`trace-flame.mjs`, del ski
 ## Después de corregir
 
 1. Un cambio a la vez. Con dos juntos no se sabe cuál ayudó.
-2. Repetir la **misma** prueba: mismo config, base, máquina y perfil.
+2. Repetir la **misma** prueba: mismo config, base, máquina, perfil y telemetría. Si el arreglo está en otra rama, combinarlo en una rama local sobre la versión que se midió, para que sea la única diferencia. Comprobar antes que las respuestas traen los mismos ids, en el mismo orden y con el mismo total.
 3. Tabla de antes y después con p50, p95, errores y consultas por petición.
 4. Una mejora menor que la diferencia entre dos corridas iguales no cuenta.
 5. Volver a correr el reporte: al quitar un cuello de botella aparece el siguiente. Parar cuando se cumple el límite acordado.

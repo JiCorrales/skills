@@ -5,19 +5,37 @@ description: "Prueba de carga con k6 para saber cuánto aguanta un sistema y dó
 
 # Estresar un sistema con k6
 
-Es el segundo de tres pasos: **medir** (`otel-distributed-tracing`), **estresar** (este) y **diagnosticar** (`diagnosticar-rendimiento`).
+Es el segundo de tres pasos: **medir** (`otel-distributed-tracing`), **estresar** (este) y **diagnosticar** (`diagnosticar-rendimiento`). También sirve solo. Para hacer todo el recorrido: `optimizar-rendimiento`.
 
 **Terminado** significa: hay una tabla por escalón con lo pedido, lo atendido, p95 y errores; se sabe en cuál escalón dejó de cumplir, o que no se llegó al límite; y quedaron guardados los `trace_id` para diagnosticar. Que k6 termine no cuenta.
 
 ## Reglas
 
-1. **La persona elige la base de datos.** Antes de la primera carga, preguntar contra cuál base se puede correr y esperar la respuesta. Una base compartida no se usa: la carga frena a los demás. Una copia en el mismo servidor tampoco aísla, porque comparte CPU, disco y memoria.
+1. **La persona elige la base de datos.** Antes de la primera carga, preguntar contra cuál base se puede correr y esperar la respuesta. Recomendar una base aislada: en una compartida, la carga frena a los demás, y una copia en el mismo servidor no aísla, porque comparte CPU, disco y memoria. Si aun así la persona elige una compartida, empezar con `max` 10, `maxVUs` 10 y `timeoutSeconds` 5, coordinar un turno con quien la usa y no subir sin otra aprobación. Con ese tope quizá no se encuentre el límite.
 2. **Nunca producción** ni un servicio de terceros (login institucional, correo, pasarela de pago). Si el flujo pasa por uno, simularlo o sacarlo de la prueba.
-3. **Solo lectura por defecto.** Escribir crea miles de filas, correos o registros de bitácora: pide aprobación aparte y un plan de limpieza. Iniciar sesión también suele escribir.
+3. **Solo lectura por defecto.** Escribir crea miles de filas, correos o registros de bitácora: pide aprobación aparte y un plan de limpieza. Iniciar sesión también suele escribir. **Un GET puede escribir** (auditoría, contadores, caché que se llena): comprobarlo en el código de cada ruta antes de incluirla.
 4. Los candados del script (`DB_APPROVED`, `ALLOW_HOST`, `ALLOW_WRITES`) representan una aprobación de la persona. No llenarlos por cuenta propia ni quitarlos.
 5. Usuarios y datos ficticios. Los tokens van en variables de entorno, nunca en el config, el log ni el reporte.
 6. Empezar siempre por `smoke`. Si falla, no subir la carga.
 7. Avisar antes de correr: contra qué, cuánto dura y cómo se detiene (Ctrl+C).
+
+## Desde cero
+
+k6 es el programa que simula a los usuarios. Es un solo ejecutable, sin servicios.
+
+1. Si ya se usó `otel-distributed-tracing`, k6 quedó en su carpeta `otel-local/bin`. Buscarlo ahí primero.
+2. Si no, mostrar qué se va a instalar, esperar el sí y elegir uno:
+
+| Sistema | Instalación |
+|---|---|
+| Windows | `winget install k6 --source winget` |
+| macOS | `brew install k6` |
+| Fedora | `sudo dnf install https://dl.k6.io/rpm/repo.rpm` y `sudo dnf install k6` |
+| Debian, Ubuntu | Repositorio `dl.k6.io/deb`, según https://grafana.com/docs/k6/latest/set-up/install-k6/ |
+| Sin administrador | Archivo de https://github.com/grafana/k6/releases, comprobando su sha256 |
+
+3. Comprobar con `k6 version`.
+4. Sin Tempo, Prometheus ni Grafana la prueba corre igual y da la tabla. Faltarían las trazas para saber **por qué** se pone lento: ofrecer `otel-distributed-tracing`.
 
 ## Fase 0 - Preparar
 
@@ -36,10 +54,14 @@ Antes de medir:
 - Tener el pipeline de `otel-distributed-tracing` arriba y comprobar que un trace llega.
 - Revisar el muestreo del collector. Con mucha carga, 100 % llena el disco: conservar errores y lentos, y bajar el resto.
 - Un rate limit activo responde 429 y tapa el límite real. Decidir con la persona si se sube en el entorno de prueba.
+- Cerrar compilaciones, pruebas y profilers en esa máquina, y acordar que nadie los corra durante la carga.
+- Levantar la app en un puerto aparte, sin tocar la que otros usan, y anotar el commit exacto.
+- Con sesión: tomar la cookie o el token una vez, dejarlo solo en memoria y no apagar la app de prueba hasta terminar también las repeticiones. Al apagarla se puede perder la sesión y haría falta otro ingreso. Si después se va a comparar con una versión corregida, planear un solo ingreso que sirva para las dos.
+- Guardar ids y orden de una respuesta por ruta, para comprobar luego que un arreglo no cambia el resultado.
 
 ## Fase 1 - Script
 
-Comprobado con k6 2.3.0 en diciembre de 2026. k6 es un solo ejecutable, también para Windows. Verificar la versión vigente antes de instalar: la 2.0 quitó `externally-controlled`, `k6 pause`, `k6 status` y `--no-summary`.
+Comprobado con k6 2.3.0 y 2.4.0 en diciembre de 2026. Verificar la versión vigente antes de instalar: la 2.0 quitó `externally-controlled`, `k6 pause`, `k6 status` y `--no-summary`.
 
 `stress.config.json`, uno por sistema:
 
@@ -59,7 +81,9 @@ Comprobado con k6 2.3.0 en diciembre de 2026. k6 es un solo ejecutable, también
 }
 ```
 
-- `rates` está en peticiones por segundo. `weight` reparte la mezcla según el uso real.
+- `rates` está en peticiones por segundo y se redondea a enteros: con `max` 10, los escalones son 1, 3, 5, 8 y 10. `weight` reparte la mezcla según el uso real.
+- `maxVUs` (opcional) es el tope de peticiones simultáneas. Evita acumular consultas si la base se frena.
+- Para una cookie: `"Cookie": "nombre=${SESSION}"`.
 - `params` son rangos de enteros. Variarlos evita medir solo la caché.
 - `status` cambia el código esperado (por defecto 200). `method` y `body` son para escrituras aprobadas.
 - Sin autenticación, borrar `headers`. `${API_TOKEN}` se toma del entorno.
@@ -94,15 +118,18 @@ const plans = { // [nombre, peticiones por segundo, segundos]
 if (!plans[profile]) throw new Error(`PROFILE debe ser: ${Object.keys(plans).join(', ')}`);
 const pause = profile === 'spike' ? 0 : 10; // deja vaciar la cola entre escalones
 const timeout = cfg.timeoutSeconds || 10;
+const maxVUs = cfg.maxVUs || 1000; // tope de peticiones simultáneas
+const only = __ENV.ONLY ? __ENV.ONLY.split(',') : null; // repetir solo algunos escalones
 const { p95Ms, errorRate } = cfg.limits;
 
 const scenarios = {}, thresholds = {}, steps = [], rateOf = {};
 let at = 0;
 for (const [name, r, s] of plans[profile]) {
-  const rate = up(r), seconds = up(s * scale);
+  if (only && !only.includes(name)) continue;
+  const rate = up(r), seconds = up(s * scale), vus = Math.min(maxVUs, Math.ceil(rate * timeout));
   scenarios[name] = {
     executor: 'constant-arrival-rate', rate, timeUnit: '1s', duration: `${seconds}s`, startTime: `${at}s`,
-    preAllocatedVUs: Math.min(500, Math.ceil(rate * 2)), maxVUs: Math.min(1000, Math.ceil(rate * timeout)), gracefulStop: `${timeout}s`,
+    preAllocatedVUs: Math.min(vus, Math.ceil(rate * 2)), maxVUs: vus, gracefulStop: `${timeout}s`,
   };
   thresholds[`http_req_duration{scenario:${name}}`] = [`p(95)<${p95Ms}`, { threshold: `p(95)<${p95Ms * 5}`, abortOnFail: true, delayAbortEval: '15s' }];
   thresholds[`checks{scenario:${name}}`] = [`rate>${1 - errorRate}`, { threshold: 'rate>0.8', abortOnFail: true, delayAbortEval: '15s' }];
@@ -112,6 +139,7 @@ for (const [name, r, s] of plans[profile]) {
   rateOf[name] = rate; // para guardar cerca de un trace normal por segundo
   at += seconds + pause;
 }
+if (!steps.length) throw new Error(`ONLY no coincide con ningún escalón de ${profile}`);
 export const options = { scenarios, thresholds, summaryTrendStats: ['med', 'p(95)', 'p(99)', 'max'] };
 
 const hex = (n) => Array.from({ length: n }, () => Math.floor(Math.random() * 16).toString(16)).join('');
@@ -187,10 +215,23 @@ $env:OUT = 'stress-01'
 k6 run --quiet -o experimental-prometheus-rw --console-output stress-01.log stress.js
 ```
 
+Bash:
+
+```bash
+read -rs API_TOKEN && export API_TOKEN   # no escribirlo en el comando
+export DB_APPROVED=NOMBRE_DE_LA_BASE_AUTORIZADA K6_NO_USAGE_REPORT=true
+export K6_PROMETHEUS_RW_SERVER_URL=http://127.0.0.1:9090/api/v1/write K6_PROMETHEUS_RW_TREND_STATS='p(50),p(95),p(99)'
+PROFILE=stress OUT=stress-01 k6 run --quiet -o experimental-prometheus-rw --console-output stress-01.log stress.js
+```
+
+- **Durante la carga**, anotar cada 10 segundos la CPU de la máquina, la CPU y memoria de la app y la RAM libre. Sin eso no se sabe si el límite es el sistema o la PC. Parar si queda menos de 1 GB libre.
+- **Repetir solo un tramo:** `ONLY=step2,step3` con otro `OUT`. Usarlo si algo ajeno corrió en ese rato; conservar el original y marcarlo como contaminado.
+- `experimental-prometheus-rw` funciona en k6 2.4 aunque no sale en la ayuda, y se quitará en k6 3. Su reemplazo es `-o opentelemetry`, con otros nombres de métricas.
+
 - **Un `OUT` y un log nuevos por corrida.** `--console-output` agrega al final del archivo: repetir el nombre mezcla corridas.
 - Prometheus necesita `--web.enable-remote-write-receiver`. Sin Prometheus, quitar `-o ...`; los resultados salen igual.
 - Ver en vivo sin Grafana: `K6_WEB_DASHBOARD=true` abre http://localhost:5665, y `K6_WEB_DASHBOARD_EXPORT=reporte.html` guarda la página.
-- `SCALE=0.1` acorta todo para ensayar. No usar esos números como resultado.
+- `SCALE=0.1` acorta todo para ensayar. No usar esos números como resultado. En una base compartida, `SCALE=0.5` reduce la molestia y todavía deja suficientes peticiones; decirlo en el reporte.
 - Código de salida: 0 cumple; 99 no cumplió un límite, que es un resultado y no una falla del script; 107 error del script o candado sin llenar.
 
 En Prometheus los tiempos de k6 quedan en **segundos**. Consultas comprobadas:

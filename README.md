@@ -4,13 +4,14 @@ Mis skills de Claude, en carpetas por tema.
 
 ## Rendimiento
 
-Tres pasos, en este orden. Sirven para cualquier aplicación, en Windows o Linux.
+Tres pasos, en este orden, y un skill que los recorre todos. Sirven para cualquier aplicación, en Windows o Linux.
 
 | Paso | Skill | Para qué |
 |---|---|---|
 | 1. Medir | [otel-distributed-tracing](rendimiento/otel-distributed-tracing/SKILL.md) | Instala OpenTelemetry y Grafana, y deja trazas, métricas, logs y flame graphs |
 | 2. Estresar | [estresar-sistema](rendimiento/estresar-sistema/SKILL.md) | Prueba de carga con k6: cuánto aguanta y dónde deja de cumplir |
 | 3. Diagnosticar | [diagnosticar-rendimiento](rendimiento/diagnosticar-rendimiento/SKILL.md) | Lista priorizada de qué corregir, con evidencia |
+| Todo el proceso | [optimizar-rendimiento](rendimiento/optimizar-rendimiento/SKILL.md) | Usa los tres, corrige lo aprobado y compara antes y después |
 
 ## Instalar en Claude Code
 
