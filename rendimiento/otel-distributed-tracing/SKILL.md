@@ -9,6 +9,16 @@ Objetivo: que un request real produzca **un solo trace** con spans de frontend, 
 
 **Terminado** significa: se consultó en Tempo un `trace_id` concreto y ahí aparecen todos los servicios esperados y al menos un span de DB. Que la app arranque o que el collector no dé errores no cuenta. Si algo no se pudo ejecutar, decirlo explícitamente en la entrega.
 
+## Paso 1 de 3: medir
+
+Este skill es el primero de tres y también sirve solo:
+
+1. **Medir** (este): instala las herramientas y deja la aplicación mandando datos.
+2. **`estresar-sistema`**: le pone carga con k6 mientras se mide.
+3. **`diagnosticar-rendimiento`**: lee todo y da la lista de qué corregir primero. Después de corregir, volver a medir igual y comparar.
+
+Al terminar, decir qué quedó listo para el paso 2 y ofrecerlo; no arrancar carga desde aquí. Entregarle al siguiente paso: carpeta `otel-local/`, direcciones de Prometheus (`127.0.0.1:9090`), Tempo (`:3200`) y Loki (`:3100`), `service.name` de cada servicio, rutas ya medidas con su línea base (mediana, p95, consultas SQL por petición, commit) y cómo repetir la medición. Si alguno de los otros dos no está instalado, decirlo y seguir sin él.
+
 ## Desde cero
 
 Sirve en una PC sin nada instalado y con una aplicación sin telemetría. Orden:
